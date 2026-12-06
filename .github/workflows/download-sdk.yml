@@ -1,0 +1,154 @@
+
+name: Prepare Android SDK for Godot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: windows-latest
+
+    env:
+      ANDROID_SDK_ROOT: C:\AndroidSDK
+      ANDROID_HOME: C:\AndroidSDK
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Download SDK packages
+        shell: pwsh
+        run: |
+          $sdkmanager = Join-Path $env:ANDROID_SDK_ROOT 'cmdline-tools\22.0\bin\sdkmanager.bat'
+
+          if (-not (Test-Path $sdkmanager)) {
+              throw "sdkmanager.bat not found: $sdkmanager"
+          }
+
+          $packages = @(
+              "platform-tools",
+              "platforms;android-35",
+              "platforms;android-36",
+              "build-tools;35.0.1",
+              "build-tools;36.1.0",
+              "cmdline-tools;latest",
+              "ndk;28.1.13356709",
+              "cmake;3.10.2.4988404"
+          )
+
+          & $sdkmanager "--sdk_root=$env:ANDROID_SDK_ROOT" "--install" @packages
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Android SDK installation failed."
+          }
+
+          Write-Host "SDK packages installed successfully."
+
+      - name: Package SDK components
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_SDK_ROOT
+          $out = Join-Path $env:RUNNER_TEMP "sdk-release"
+
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+
+          $components = @(
+              @{ Name = "platform-tools"; RelativePath = "platform-tools" },
+              @{ Name = "platforms-android-35"; RelativePath = "platforms\android-35" },
+              @{ Name = "platforms-android-36"; RelativePath = "platforms\android-36" },
+              @{ Name = "build-tools-35.0.1"; RelativePath = "build-tools\35.0.1" },
+              @{ Name = "build-tools-36.1.0"; RelativePath = "build-tools\36.1.0" },
+              @{ Name = "cmdline-tools-latest"; RelativePath = "cmdline-tools\latest" },
+              @{ Name = "ndk-r28b"; RelativePath = "ndk\28.1.13356709" },
+              @{ Name = "cmake-3.10.2"; RelativePath = "cmake\3.10.2.4988404" }
+          )
+
+          foreach ($item in $components) {
+              Write-Host "Packaging $($item.Name)..."
+
+              $source = Join-Path $sdk $item.RelativePath
+
+              if (-not (Test-Path $source)) {
+                  throw "Missing SDK component: $source"
+              }
+
+              $stage = Join-Path $env:RUNNER_TEMP ("stage-" + $item.Name)
+
+              if (Test-Path $stage) {
+                  Remove-Item $stage -Recurse -Force
+              }
+
+              New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+              $parent = Split-Path $item.RelativePath -Parent
+
+              if (-not [string]::IsNullOrWhiteSpace($parent)) {
+                  $targetParent = Join-Path $stage $parent
+                  New-Item -ItemType Directory -Path $targetParent -Force | Out-Null
+
+                  Copy-Item -LiteralPath $source -Destination $targetParent -Recurse -Force
+              }
+              else {
+                  Copy-Item -LiteralPath $source -Destination $stage -Recurse -Force
+              }
+
+              $zip = Join-Path $out ($item.Name + ".zip")
+
+              Compress-Archive `
+                  -Path (Join-Path $stage '*') `
+                  -DestinationPath $zip `
+                  -CompressionLevel Fastest `
+                  -Force
+
+              if ((Get-Item $zip).Length -ge 2GB) {
+                  throw "Package exceeds GitHub release asset size limit: $($item.Name)"
+              }
+          }
+
+          Write-Host "All SDK components packaged."
+
+      - name: Publish private GitHub release
+        shell: pwsh
+        run: |
+          $tag = "android-sdk-godot-4.7.2"
+
+          $assets = @(
+              Get-ChildItem "$env:RUNNER_TEMP\sdk-release\*.zip" |
+              ForEach-Object { $_.FullName }
+          )
+
+          if ($assets.Count -ne 8) {
+              throw "Expected 8 package archives, found $($assets.Count)"
+          }
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag @assets `
+                  --clobber `
+                  --repo $env:GITHUB_REPOSITORY
+          }
+          else {
+              gh release create $tag @assets `
+                  --title "Android SDK for Godot 4.7.2" `
+                  --notes "Windows Android SDK components downloaded through the Android SDK Manager." `
+                  --repo $env:GITHUB_REPOSITORY
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Publishing GitHub release failed."
+          }
+
+          Write-Host "Release published successfully."
